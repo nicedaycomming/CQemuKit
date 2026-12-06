@@ -34,7 +34,7 @@ sudo apt install gcc libncurses-dev qemu-system-x86 qemu-utils
 
 只编译本程序时，真正必须的是 C 编译器和 ncurses 宽字符库
 
-## 编译
+## GCC编译命令
 
 ```bash
 gcc -O2 -Wall -o vmqemu vmqemu.c -lncursesw
@@ -180,4 +180,4 @@ vmqemu --version            只打印版本号
 
 ## 版本
 
-v1.41
+v1.41 (20261121)
