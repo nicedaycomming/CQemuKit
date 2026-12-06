@@ -1,183 +1,169 @@
-# vmqemu — Termux 上的 QEMU 虚拟机管理器
+# CQemuKit v1.82
 
-单文件 C + ncurses 写的 TUI 虚拟机管理器，把 Termux 下手工敲 qemu 参数这件事变成菜单操作
-原版是 1000 多行的 bash 脚本，vmqemu 是 C 重写版，并补上了 QMP 控制（暂停、恢复、关机、快照、挂起）
+仓库地址：<https://github.com/whoishow/CQemuKit>
 
-当前版本 v1.41
+面向 Linux 与移动端终端的 QEMU 虚拟机管理器，用 C 与 ncursesw 写成，单文件运行、不依赖图形界面，也不需要 Python 或 PIL：截图走 QEMU 的 `screendump`，PNG 由内置 C 代码直接编码（`tools/dev/` 下两个预览脚本是开发期用的，不属于程序运行链路）
 
-## 程序特性
+功能覆盖虚拟机的创建、配置、启动与控制：硬件与固件选择、磁盘与光盘、共享文件夹（9p + FAT 双挂）、VNC 与 SSH 端口、QEMU 监视器、串口控制台、PNG 截图、运行日志与启动命令查看，以及启动前的 QEMU 与固件环境自检
 
-- 多架构：x86_64、aarch64、riscv64、ppc、s390x
-- 一台机器一套配置，存在 `~/start/<虚拟机名>.sh`，可读可改
-- 磁盘、ISO、软盘、附加盘、共享目录
-- 网卡、用户模式网络、SSH 端口转发、DNS配置修改
-- 显示：无头、VNC、SPICE、SDL、GTK
-- UEFI：ARM 用 edk2，x86 用 OVMF，变量盘按固件大小自动生成
-- 串口控制台：把 qemu 的串口挂到 pty，直接在界面里显示和输入，Ctrl+] 退回菜单
-- 运行控制：暂停、恢复、ACPI 关机、强制停止、在线快照、挂起到磁盘
-- 启动前环境自检：缺模拟器、缺固件会先弹一页说明，不挡着用
-- 端口自动避让：SSH 从 2222、VNC 从 5901 起扫，跳过被占和本机其他虚拟机
+本工程是原单文件 `vmqemu.c`（5813 行）按《cqemukit-Linux通用化-设计定稿》第 14 节拆成一包源码的成果。
 
-## 依赖
+## 依赖与 ncursesw
+
+界面用 ncurses 的宽字符版本（`ncursesw`，w = wide），链接参数是 `-lncursesw`
+
+普通版 ncurses 按字节计算宽度，一个汉字占 3 字节却只占 2 列，中文界面会错位、串行；宽字符版用 `wcwidth` 取每个字符的实际列宽，全角汉字、框线符号都能对齐
+
+Debian/Ubuntu 装 `libncurses-dev`（提供 `libncursesw.so`），Fedora 系装 `ncurses-devel`，Arch 装 `ncurses`；运行期只需要 `libncursesw.so.6`
+
+## 目录
+
+```
+cqemukit/
+├── Makefile
+├── README.md
+├── cqemukit              # 编译产物（make 之后才有）
+├── orig_vmqemu.c         # 改造前单文件原样备份，供 argv 回归比对
+├── src/
+│   ├── cqemukit.h        # 唯一公共头：类型、宏、全部模块原型
+│   ├── app.c             # App 单例、路径解析、首次迁移、字符串小工具
+│   ├── probe.c           # QEMU/固件/发行版探测（纯逻辑，好测）
+│   ├── vm.c              # 配置读写、argv 拼装、生命周期、QMP、socket
+│   ├── console.c         # ANSI 网格 + 串口前台控制台
+│   ├── ui.c              # ncurses 组件与全部页面
+│   └── main.c            # CLI、信号、启动自检、入口
+├── test/test_core.c      # 纯逻辑单元测试（72 项断言）
+├── tools/argv_compare.sh # 改造前后 argv 逐字节一致验收
+└── tools/dev/ui_snap.py   # 开发期预览：在 pty 里跑界面并还原成文本（仅此用途，运行时不调用）
+    └── dev/ui_png.py    # 开发期预览：把界面渲染成 PNG，用 pyte 与 PIL
+```
+
+依赖方向单向：`ui → vm → app → probe`，`console → vm`，`main → 全部`。反向引用会在链接期暴露。
+
+## 构建
+
+Debian/Ubuntu：
+
+```sh
+sudo apt install build-essential pkg-config libncursesw5-dev
+make            # 产出 ./cqemukit
+make strict     # -O0/-O1/-O2/-O3/-Os 五档 + -Wall -Wextra -Wshadow -Wpedantic，0 告警
+make check      # 单元测试，不需要终端、不需要真 qemu
+```
 
 Termux：
 
-```bash
-pkg install clang ncurses-utils ncurses qemu-system-x86-64-headless qemu-system-aarch64-headless qemu-utils
+```sh
+apt install clang make ncurses-utils
+make
 ```
 
-Debian / Ubuntu：
+没有 `pkg-config` 或查不到 ncursesw 时，Makefile 自动退回 `-lncursesw -ltinfo`。
 
-```bash
-sudo apt install gcc libncurses-dev qemu-system-x86 qemu-utils
-```
+## 界面约定
 
-只编译本程序时，真正必须的是 C 编译器和 ncurses 宽字符库
+- 全界面文案统一为陈述句：控制菜单说明、环境检查结论、固件页提示、校验错误都用「未配置 / 请… / 可能导致…」这类写法，不用「开不了机」「没停掉」「别…」这类口语。
+- 状态判定带磁盘兜底：pid 文件丢了但 qemu 还活着占着盘时，按 `/proc` 扫命令行认领这台虚拟机，写回 pid 并显示 [运行中]，不再误报「磁盘被其他进程占用」；同一台 2 秒内只扫一次，避免主页重画卡顿。
+- v1.70：界面文案统一句末不加句号；主页改为按需重扫与重画（空闲时每秒最多刷新一次，按键只重画一次），/proc/meminfo 结果缓存 3 秒；环境检查新增「图像转换」分组，标注 PNG 由内置 C 代码生成、不依赖 Python
+- v1.71：启动成功的提示只在启用共享时弹出，其余情况写底行状态；共享提示按客户机架构只给对应的一条（x86 才提 Windows 盘符），9p 一行改为 `标签 + 挂载命令` 形式
+- v1.72：占位值（未启用、无、未选择、未设置）统一加半角方括号并以浅灰显示；新增 `i [关于]` 页，含工具简介、版本、数据目录与仓库地址 https://github.com/whoishow/CQemuKit
+- v1.73：关于页精简为版本、仓库、邮箱、作者与简介五项，作者与邮箱在 `src/cqemukit.h` 的 `APP_AUTHOR` / `APP_EMAIL` 里改一处即可全局生效
+- v1.75：修「换新版本后老进程占着镜像导致启动失败」——`-drive media=disk,if=virtio,file=...` 这种把 `file=` 埋在中间的参数以前漏判，现在按参数内任意位置的 `file=` 取值比较；检出占用后不再弹「是否终止」，直接把该进程认领回这台虚拟机并写回 pid，主页显示 [运行中]
+- v1.76：所有红色统一为亮红 `S_RED`（危险项、错误、状态条同一色）；字段名改白色，只有 [未启用]/[无] 这类占位值用浅灰；主页标题改「虚拟机列表」并在其下空一行；说明栏标题下空一行；提示里的「上下」改箭头 `↑↓`
+- v1.77：接控制台时如果默认 socket 连不上，会从该 QEMU 进程的 `-serial` / `-chardev` 参数里取出真实 socket 再试一次；仍失败则如实显示「该进程的串口参数」与「本程序要连的 socket」，不再用「旧版本」这种含糊说法
+- v1.78：UEFI 虚拟机（可写变量盘是 pflash）不支持 QEMU 内部快照，控制菜单里的「挂起」直接灰显并在说明区标注，回车给出替代方案（暂停、正常关机、改固件），不再等到 savevm 失败才报错
+- v1.79：正常关机后不再显示 [异常]——pid 记录还在但进程已退出时，先看 `qemu.log` 末尾有没有硬错误（`Failed to get`、`Could not open` 等），没有就清掉 pid 记录回到 [未启动]；关于页作者与邮箱改为 `How` / `3693257606@qq.com`
+- v1.80：UEFI 虚拟机可挂起——pflash 设备不能进 QEMU 内部快照，改用 QMP `migrate` 把内存与设备状态写成独立 `<名字>.mem`，恢复时用 `-incoming file:` 读回；启动参数按挂起标记的第一行区分 `migrate` 与老式 `-loadvm suspend`，删除挂起存档时连带删内存文件
+- v1.81：修「强制断电后什么都不显示」——结果原来写进底行状态条，而控制菜单页没有状态条，菜单重画就把字盖掉了；现在改用提示面板显示「已强制停止 / 已关机 / 未启动」，并且判活改用 `vm_live_pid()`，pid 文件丢失也能操作
+- v1.82：修状态条「只能显示到 `[无法` 就断掉」——根因是 qemu.log 从中间按字节切进来，切在半个汉字上，整串 UTF-8 转换失败、退回按字节画就只剩前半截；现在日志尾部先跳到行首再读，显示层遇到坏字节换成 `?` 继续画完，状态条放不下时补 `…` 而不是硬截
+- 主页是双栏：左边一列虚拟机（上下移动，多了就在左栏里滚，右下角显示 `3/8`），右边 2/3 放当前这台的要点（架构、主板、CPU、内存、磁盘、光驱、显示、固件、声卡、网卡、共享）；顶部一排按钮 `n [新建]  s [设置]  b [启动]  m [控制]  f [固件]`，Tab 在按钮间走，回车就按。终端窄于 74 列或矮于 18 行时自动退回原来的整屏卡片版。
+- 配色分三层：页头和按钮键位最亮（白），字段名用浅灰（256 色下是 bright black），值用默认白；运行中绿、错误红、选中行整条反白。浅灰只用于「标签 / 次要信息」，不拿它写正文。
+- 选中一律是同一套记号：第 0 列一个青色 `>`，整行反白，文字从第 2 列起；没有选中行时不留任何记号。
+- 全文只用三种颜色角色：白（正文、页头、分组标题）、浅灰（标签、次要信息、细线）、红 / 绿 / 黄（缺失、正常、暂停）。不再出现蓝色，也不给浅灰加粗（多数终端会把灰粗体顶成白色，看着就不统一）。
+- 不用装饰性符号：状态写「运行 / 停止」「正常 / 缺失 / 可选」这类两三个字的词，方向键提示写「上下」，分隔线只保留 `─`、`│` 两种画线字符，其余一律 ASCII。
+- 分组用横线分段，不用缩进堆层次：配置页的分组标题（`[硬件]`、`[存储]`、`[显示]`）后面接一条浅灰细线；主页详情在「硬件 / 存储 / 其他 / 日志」之间各插一条细线；固件页的三段标题、控制菜单的信息块下面也是同样的线。
+- 主页左栏的状态不再写「运行 / 停止」两个字，只留一个圆点：绿点运行、灰点停止，名字长的时候不至于被挤掉。
+- 新建虚拟机就地完成：在左栏列表下面直接输入名字，回车即建，不跳新页面、也不弹磁盘对话框；建完停在主页并提示「按 s 设置磁盘 按 b 启动」。
+- 选中行不再加 `>` 之类的记号，只保留整行反白；菜单、配置页、固件页统一从第 1 列起排。
+- 字段名说明用途：`显示方式`（VNC / SDL 等画面输出方式）、`共享文件夹`（宿主机共享给虚拟机的目录）、`共享方式`、`挂载标签`、`挂载点`、`只读共享`、`自动挂载`、`硬盘A`、`主板类型`、`硬盘A / 硬盘B / 光驱A / 光驱B / 软驱A / 软驱B`。
+- 状态统一方括号并按状态分色：未启动（浅灰）、已挂起（蓝）、已暂停（黄）、运行中（绿）、异常（红）。异常＝pid 文件还在但进程已经没了，多是上次被强杀留下的。
+- 控制菜单上下移动改为整列表重绘，不再用增量重绘，避免滚动后残留旧行和文字错位。
+- 配置页在 78 列以上才分栏，窄屏自动回到单栏，免得说明栏挤成两行字叠在一起；每行只清左栏、说明区整块重画，翻页不会留下上一帧的白条。
+- 配置页改成双栏：左栏字段、右栏「说明」随选中项变，统一用陈述句写用途与影响，不用口语；主页日志改为多行折行显示（保留最后 6 行），不再截成一行省略号，超出可见区域结尾补「…」；新增 `[共享]` 分组，和其他分组一个样子。
+- 共享分组第一项是 `启用共享` 总开关，[开]/[关]，默认关；关着时下面几项填了也不生效，选目录不会顺手打开它。路径与挂载点默认都空着，空路径或空挂载点启动会被拦住并说明补哪个。
+- 共享文件夹可配：`挂载点` 默认空着，**空着就等于不共享**，启动会拦住并提示补一个绝对路径；`共享文件夹` 回车走目录选择器，选完若没填挂载点会顺势让你补。`共享方式` 三档——`自动`（默认，同时挂 9p 与 FAT，Linux 走 9p、Windows 直接多一个盘）、`只挂 9p`、`只挂 FAT`；只读没法套在 FAT 上，所以自动档开只读时只挂 9p，Windows 那一侧就不共享了；`挂载标签` 是客户机认的名字，默认 `hostshare`；`挂载点` 默认 `/mnt/hostshare`；`只读共享` 给 QEMU 加 `readonly=on`；`自动挂载` 打开时，启动会生成 `<运行目录>/fstab-<名字>.txt`，并在启动提示里直接给出 `mount -t 9p -o trans=virtio ...` 命令。启动前会校验：目录必须存在、标签不能带空格/逗号/等号、挂载点必须是绝对路径、9p 路径不能带逗号。
+- 启动前拦一道硬伤：aarch64 机器没有 BIOS，找不到 UEFI 固件时直接拒绝启动并说明放哪里，不再让 QEMU 空转（现象是 VNC 黑屏、串口一个字都没有）。
+- 截图直接出 PNG：先让 qemu 用 `screendump` 的 `format=png` 参数输出；老版本 qemu 只给 PPM 时，程序自己按 PNG 规范（stored deflate + CRC32/ADLER32）转成 PNG，不需要 python / PIL / ImageMagick。文件落在虚拟机的运行目录 `<名字>.png`。
+- 控制菜单改成主页同款双栏：左栏 16 项操作，右栏写选中项干什么、有什么后果，危险项标红并注「这一步不可撤销」，运行中才能用的项在未启动时提示「需要虚拟机正在运行」；操作名后面不再挂方括号注解。
+- 控制菜单加「QEMU 监视器 [HMP 命令]」：整屏一个命令行，命令走 QMP 的 `human-monitor-command` 交给 qemu 自己的监视器执行，`info status`、`info block`、`info network`、`info vnc`、`help` 这些都能用；输出按宽度折行，保留最近 200 行，Esc 返回。
+- 界面文案不再出现平台名，统一按「Linux 上的 QEMU 虚拟机管理器」表述。
+- 任何文字都不许写到窗口右边界之外：`put_u8()` 在 `maxw<=0` 时自己按「到右边还剩几列」裁剪，所以长路径、长日志、长命令一律在本行截断（ncurse 到行尾自动折行会把字甩到下一行第 0 列，也就是串到左栏去）。主页日志按真实可用列宽算，超长从左边省略并挪到词边界，不切半个英文单词。
+- 主页详情里的磁盘一栏补上实际占用（`32.0G`），长路径用 `…/目录/文件名` 只留尾巴；配置页里放不下的路径也按这个规则压，绝不把值截成半截。
 
-## GCC编译命令
+- 每个页面同一套骨架：第 1 行左边 `CQemuKit`、后面灰字跟页名、右边 `v1.73`；第 2 行一条横线；内容从第 3 行开始；最后一行放快捷键提示。主页就是这套，别的页面照抄。
+- 底行提示只放动词，动词用半角方括号：`↑↓ [选择]   Enter [打开]   Esc [退出]`；窄终端只缩间距，不删方括号。
+- 一句话的短提示用半角方括号包住（页名里的名字、状态、次要说明一律写 `[ ]`，不用中文括号）：`[已保存]`、`[缺 1 个]`、`[未启动]`、`[就绪]`；多行长说明保持原样，只去掉句末句号。这条规则在 `status_set()` 里统一收口，不用逐处手写。
+- 多行说明不塞状态条：`ui_msg()` 里带 `\n` 的文本自动转成「提示」小面板（标题 + 横线 + 正文 + 底行 `Enter [关闭]`），状态条只留一句话。
+- UEFI 变量盘：缺文件时启动自动建（内容全零，edk2 首次启动自己格式化）；**尺寸跟固件对不上时不静默重建**，启动前直接报「变量盘尺寸不对」并指向控制菜单里的「清空UEFI变量盘」——那边的删除是显式的，会丢启动项，所以留给人按
+- 固件页右侧状态压到两字以内：`内置` / `就绪` / `缺失` / `损坏` / `自动` / `可选`，窄终端也不会折行。
+- 界面文字句末不加句号；确认框结尾用 `？`，选项写成 `[y] 确认 [n] 取消`。
 
-```bash
-gcc -O2 -Wall -o vmqemu vmqemu.c -lncursesw
-```
+## 平台覆盖
 
-Termux 上用 clang 也可以：
+代码只用 POSIX + ncursesw，不依赖任何 GNU 扩展（无 `asprintf` / `getline` / `popen` / `strdupa` / `wordexp`），`-std=c99 -Wall -Wextra` 零告警。只考虑 64 位目标。
 
-```bash
-clang -O2 -Wall -o vmqemu vmqemu.c -lncursesw
-```
+实测结果（2026-12）：
 
-## 快速开始
+- glibc x86_64：gcc 编译、76 项单测全过、界面正常。
+- musl x86_64：用 `x86_64-linux-musl-gcc` + 交叉编出来的 ncursesw 静态构建，`--version` 可运行、`make check` 76 项全过。
+- musl aarch64：`aarch64-linux-musl-gcc` 静态构建通过、零告警（本机没有 ARM 机器，未做运行验证）。
+- Termux（Android bionic，aarch64）：实机 `make` 通过并运行。
 
-```bash
-./vmqemu
-```
+设计上处理过的差异：`PATH` 不全时补 `$PREFIX/bin`、`/usr/local/bin`、`/usr/bin`；AF_UNIX 路径超长或 `/sdcard` 是 FUSE 挂载时退回 `TMPDIR`；稀疏盘；无 root；终端非 UTF-8 时线框退成 ASCII（`ui_init` 里先 `setlocale`，否则宽度全算错）；终端窄于 74 列或矮于 18 行退回整屏卡片版。
 
-第一次启动会先做环境自检，缺东西会列出缺哪项和对应安装命令，按 q 或 Esc 跳过
-然后在主页按提示新建虚拟机，先建磁盘再选固件，最后按 b 启动并接控制台
+没覆盖的：32 位目标（明确不支持）；aarch64 只在编译层验证过，运行需要真机或 ARM 主机。
 
-## 界面与按键
+## 环境检查与自动修复
 
-### 主页
+环境检查页按主页那套排版：`宿主` / `虚拟机监控程序` / `固件` / `检查结果` 四段，段标题带细线，左边浅灰标签，右边值，最右一列状态（正常绿、缺失红、可选灰）。
 
-| 按键 | 作用 |
-|---|---|
-| ↑ ↓ | 选择虚拟机 |
-| Enter | 打开虚拟机页 |
-| b | 没在跑就启动，在跑就接串口控制台 |
-| c | 打开配置页 |
-| x | 删除虚拟机 |
-| Esc | 退出 |
-| g / G | 跳到第一台 / 最后一台 |
+缺东西时底行直接问 `是否修复以上问题 [y/n]？`：按 `y` 就把「缺的包」装上（缺哪个装哪个，不整包重装），同时把固件目录建好；按 `n` 只看不动，之后按 `r` 还能再修。装包会先 `endwin()` 让出终端，`sudo` 的密码提示和包管理器的输出都看得见，装完回车回到界面，并重新检查一遍告诉你还剩几项。
 
-### 虚拟机页
+固件只认 CODE 也可以：`edk2-aarch64-code.fd` 这类包里只带固件、不带变量盘模板，此时直接采用它，变量盘按 CODE 尺寸在启动时现建（全零，edk2 首次启动自己格式化）。Termux 装的 `qemu-system-aarch64-headless` 就属于这种，不需要再单独下载 `QEMU_EFI.img`。
 
-列出启动、控制台、配置、暂停、恢复、关机、强制停止、快照、挂起、日志、启动命令、删除等条目
-状态一行显示当前是运行中、已暂停、已挂起还是未启动
+固件页顶部先给一行「系统固件 [就绪] + 实际路径」，下面三个手动清单在系统固件可用时降级成「可选」，不再标红。
 
-### 控制台
+检测模拟器时先查 `PATH`，查不到再补 `$PREFIX/bin`（Termux）、`/usr/local/bin`、`/usr/bin` 三处；装了包却报「缺失」多半是 `PATH` 不全，这条兜底就是为它加的。
 
-- 键盘输入直接送进虚拟机串口
-- Ctrl+] 退回菜单，虚拟机继续运行
-- Ctrl+ALT+Q 同样退出控制台
-- 同一台虚拟机重连保留屏幕历史，换一台才清屏
-- 底部一条是状态栏，显示虚拟机名、架构、VNC 和 SSH 端口
+固件不自动下载（地址各自不同、还带许可确认），`y` 只保证目录存在，剩余项会写明放到哪。Termux 上装包用 `pkg install -y qemu-system-x86-64-headers qemu-system-aarch64-headers qemu-utils`，Debian 系用 `sudo apt install -y`，Fedora / Arch / SUSE 各自对应，认不出的发行版只给提示不瞎装。
 
-### 输入与确认
+文案统一收了一遍口语：`暂无虚拟机`、`未挂载`、`无运行记录`、`磁盘已创建 [路径]`、`变量盘不存在，启动时自动创建`、`正在保存 N MB 内存到磁盘，请勿退出`。界面里不出现「你」「吧」「看看」「别」这类说法。
 
-- 输入框在底行，黄字提示，不用另开窗口
-- 确认框也在底行，Enter 或空格是取消，其他键是继续
-- 报错红底白字短暂停留，成功绿色，停止类提示黄色 `[已停止]`
+## 安装提示
 
-## 文件与路径
+- Termux 也用 `apt`，不再出现 `pkg install`：`apt install qemu-system-aarch64-headless qemu-utils`。
+- 其他发行版按包管理器给命令：Debian/Ubuntu `apt`、Fedora/RHEL `dnf`、Arch `pacman`、openSUSE `zypper`。
+- 认不出发行版时给中性提示（「装 qemu-system 与 OVMF / edk2-aarch64 即可」），不猜包名、不硬编码某一个平台。
 
-| 内容 | 位置 |
-|---|---|
-| 虚拟机配置 | `~/start/<名字>.sh` |
-| 固件目录 | `~/start/firmware` |
-| 运行文件 | `<磁盘目录>/<磁盘名去掉后缀>/` |
-| 没有磁盘时 | `~/start/<虚拟机名>/` |
-| 旧目录 | `~/.vvm`，现在只在需要固件时创建 |
-| socket | 优先运行目录，路径过长或 FUSE 不支持时退到 `$TMPDIR`、`/tmp`、`~` |
+## 这一期改了什么
 
-运行目录里放 pid、串口日志、qemu 标准输出日志、QMP socket、串口 socket、挂起标记、截图等
-磁盘放在 `/storage/emulated/0/...` 时不能 bind AF_UNIX，socket 会自动退到 TMPDIR
+1. **改名**：界面标题、`--version`、`--help` 统一 `CQemuKit`；可执行文件 `cqemukit`；数据根 `~/cqemukit`（`$CQEMUKIT_HOME` 或 `-home` 覆盖），下面 `conf/ firmware/ cache/ run/` 四件套。
+2. **首次迁移只复制不搬**：`~/start/*.sh`、`~/.vvm/firmware/`、`~/config/*.sh` 复制进新目录，原件保留，失败可重跑，底行提示迁移数量。
+3. **固件成配对表**：`FW_PAIRS` 里每条写明 arch + CODE + VARS，只认 2M/4M/64M 三档尺寸，VARS 与 CODE 不等长即判不可用并提示「重建变量盘」，不再静默 `ftruncate`；qcow2 型 CODE 只列出不自动选用；Termux 老布局 `QEMU_EFI.img + QEMU_VARS.img` 单独保留。
+4. **QEMU 能力探测**：解析 `--version` 主次版本，`-machine help` / `-accel help` 结果缓存到 `cache/qemu-<arch>.txt`（首行存二进制路径与 mtime，qemu 一换自动失效）；启动前预检主板是否存在，mac99 在 QEMU 7.2 上直接给出「8.0 才加入」的红字说明，而不是等 qemu 退出。
+5. **发行版识别 + 统一 apt**：读 `/etc/os-release` 的 `ID` / `ID_LIKE` 给安装建议，Termux 走 `apt` 与自己的包名，其余发行版用各自包管理器，认不出给中性提示。
+6. **界面统一到主页那套**：`ui_menu_hdr`、`ui_pager`、文件选择器都改成整屏 + `page_head()`，配置页/固件页/虚拟机页换成同一套页头；短提示统一方括号、句末无句号。
+7. **socket 名**：`cqemukit-<机器名>.sock`；`sun_path` 只有 108 字节，`SOCKPATH_MAX` 相应从 104 收到 98，原有 bind 探测与退 `/tmp` 逻辑不变。
 
-## 配置文件
+旧配置完全照旧能读：解析 `.sh` 只读变量不执行函数，查找顺序 `conf/<名字>.sh` → `~/start/<名字>.sh` → `conf/<名字>.vm` → 按 `VM_NAME` 反查。
 
-一台虚拟机一个 shell 变量文件，内容是 `VM_` 开头的赋值，加载时用 shell 语法解析，名字里带空格也可以
+## 验收
 
-主要字段：
+- `make strict`：五档优化全部 0 告警（改造前单文件在同参数下 52 条告警）。
+- `make check`：72 项断言全过，含「变量盘缺失报错、有则删除」与 UEFI 变量盘策略，覆盖版本解析（含畸形输入）、`-machine help` 解析、固件配对三种场景、尺寸档与等长判断、`os-release` 的 `ID_LIKE` 链、`CQEMUKIT_HOME` 覆盖与迁移不动原件、argv 生成一致性。
+- `tools/argv_compare.sh <旧二进制> <新二进制> <配置名>`：同一份配置两边 `--command` 输出逐字节一致（固件路径归一后）。
+- `tools/dev/`：两个开发期预览脚本（`ui_snap.py` 转文本、`ui_png.py` 渲染 PNG）。程序本体不调用它们，只是调试界面时省得手敲；运行时依赖为零，删掉整个 `tools/` 目录照样编译运行。
 
-```
-VM_ARCH / VM_MACHINE / VM_CPU / VM_CORES / VM_THREADS / VM_MEM
-VM_GPU / VM_AUDIO / VM_IF_TYPE / VM_NVIRT
-VM_FIRMWARE / VM_BIOS_FILE / VM_CODE_FILE / VM_VARS_FILE
-VM_HDA / VM_HDA2 / VM_CDROM / VM_CDROM2 / VM_FDA / VM_FDB
-VM_SHARED / VM_SHARED_PATH
-VM_NIC / VM_NET_USER / VM_SSH_PORT / VM_DNS1 / VM_DNS2
-VM_BOOT / VM_BOOT_MENU
-VM_DISPLAY / VM_VNC_EXT / VM_VNC_ADDR / VM_VNC_PORT / VM_VNC_PASS / VM_SPICE_PORT
-VM_MEM_AUTO / VM_LOCALTIME / VM_OVERCOMMIT / VM_ARGS
-```
+## 尚未做（设计文档明确排除）
 
-`VM_ARGS` 是原样追加的自定义参数，写错 qemu 会直接报错退出
-
-## 命令行
-
-```
-vmqemu                      打开菜单
-vmqemu --command [名字]     打印前台启动命令，不执行
-vmqemu --command-bg [名字]  打印后台启动命令，不执行
-vmqemu --run [名字]         前台启动
-vmqemu --run-bg [名字]      后台启动
-vmqemu --firmware           列出固件状态和目录
-vmqemu --version            只打印版本号
-```
-
-不给名字时用列表里第一台
-`--command` 打印的就是界面实际执行的那条命令，可以直接复制到终端排查
-
-## 串口控制台与 VNC
-
-- 串口固定用 `-chardev socket` 加 `-serial chardev`，日志写文件，界面通过 socket 连接
-- 虚拟机没有向串口输出时，控制台显示一段说明，按回车可能才会刷出内容
-- 这种情况不等于 VNC 没画面，可以切到 `VNC:127.0.0.1:5901` 看
-- 串口没接出来的旧进程，按 b 会提示先用 VNC，退出后重新启动即可
-
-## 固件
-
-- ARM：`edk2-aarch64-code.fd`，大小应在 60–70 MB，变量盘同为 64 MB
-- x86：`OVMF_CODE.fd` / `edk2-x86_64-code.fd`，变量盘按 CODE 实际大小生成，必要时拷系统 OVMF vars 模板
-- x86 默认 BIOS 用 QEMU 自带的 SeaBIOS，`bios.bin` 显示为内置，不需要额外文件
-- Termux 里 `pkg install qemu-system-aarch64-headless` 装好的固件会自动使用，不用手工拷贝
-- 自定义固件放 `~/start/firmware`，名字对上就会优先使用
-
-## 挂起与快照
-
-- 在线快照走 QMP `savevm`，失败会返回 qemu 的错误原文
-- 挂起到磁盘需要磁盘支持快照，qcow2 可以，raw 不行
-- pflash 可写变量盘会让 `savevm` 失败，这是 qemu 限制
-- 挂起前会检查磁盘空间，过程在界面里按秒刷新
-
-## 退出码
-
-| 码 | 含义 |
-|---|---|
-| 0 | 正常 |
-| 1 | 用户取消 |
-| 2 | 缺依赖 |
-| 3 | 文件不存在 |
-| 4 | 文件损坏 |
-| 5 | qemu 执行失败 |
-| 6 | 参数不合法 |
-
-## 已知限制
-
-- 纯 TUI，依赖终端支持宽字符和颜色
-- 挂起、快照受 qemu 和设备类型限制，不是所有组合都能用
-- Termux 的 FUSE 存储不支持 AF_UNIX bind，socket 会落到 TMPDIR
-- 固件、内核、qemu 版本升级后建议重跑一次环境自检
-
-## 版本
-
-v1.41 (20261121)
+依赖注入式重构、qemu-user、VFIO/vhost/vDPA/storage-daemon/pr-helper/QMP 面板等 L4 功能，以及原文档里 L1+L2 的功能扩展，均不在这一期。
