@@ -166,4 +166,4 @@ make
 
 ## 尚未做（设计文档明确排除）
 
-依赖注入式重构、qemu-user、VFIO/vhost/vDPA/storage-daemon/pr-helper/QMP 面板等 L4 功能，以及原文档里 L1+L2 的功能扩展，均不在这一期。
+依赖注入式重构、qemu-user、VFIO/vhost/vDPA/storage-daemon/pr-helper/QMP 面板等 L4 功能，以及原文档里 L1+L2 的功能扩展，均不在这一期。test pair badge
